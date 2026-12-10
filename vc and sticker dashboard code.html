@@ -1,0 +1,100 @@
+function exportAllSheetPhotosToDrive() {
+  const SHEET_NAME = 'Form Responses 1';        // Exact tab name
+  const LINK_COLUMN = 6;              // Column with links/formulas (A=1, B=2, C=3...)
+  const START_ROW = 12;                // First row containing data (skip headers)
+  const FOLDER_NAME = 'Sheet_Photos_Export';
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) throw new Error('Sheet not found: ' + SHEET_NAME);
+
+  const folder = DriveApp.createFolder(FOLDER_NAME);
+  let linkCount = 0;
+  let uploadedCount = 0;
+  let failedRows = [];
+
+  // --- PART 1: Download Drive links & =IMAGE() URLs ---
+  const lastRow = sheet.getLastRow();
+  if (lastRow >= START_ROW) {
+    const range = sheet.getRange(START_ROW, LINK_COLUMN, lastRow - START_ROW + 1, 1);
+    const values = range.getValues();
+    const formulas = range.getFormulas();
+    const richTexts = range.getRichTextValues();
+
+    for (let i = 0; i < values.length; i++) {
+      const rowNum = START_ROW + i;
+      const rawFormula = formulas[i][0] || '';
+      const rawValue = String(values[i][0] || '').trim();
+      const richLink = richTexts[i][0] ? richTexts[i][0].getLinkUrl() : '';
+
+      let urls = [];
+      if (richLink) {
+        urls.push(richLink);
+      } else if (rawFormula) {
+        const match = rawFormula.match(/https?:\/\/[^"'\s,)]+/g);
+        if (match) urls = match;
+      } else if (rawValue) {
+        const match = rawValue.match(/https?:\/\/[^"'\s,)]+/g);
+        if (match) urls = match;
+      }
+
+      urls.forEach((url, idx) => {
+        try {
+          const driveIdMatch = url.match(/(?:\/d\/|[?&]id=)([a-zA-Z0-9_-]{25,})/);
+          if (driveIdMatch) {
+            const file = DriveApp.getFileById(driveIdMatch[1]);
+            const suffix = urls.length > 1 ? `_${idx + 1}` : '';
+            file.makeCopy(`Row${rowNum}${suffix}_${file.getName()}`, folder);
+            linkCount++;
+          } else {
+            const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+            if (response.getResponseCode() === 200) {
+              const blob = response.getBlob();
+              const ext = (blob.getContentType().split('/')[1] || 'jpg').split('+')[0];
+              blob.setName(`Row${rowNum}_${idx + 1}.${ext}`);
+              folder.createFile(blob);
+              linkCount++;
+            } else {
+              failedRows.push(rowNum);
+            }
+          }
+        } catch (e) {
+          failedRows.push(rowNum);
+        }
+      });
+    }
+  }
+
+  // --- PART 2: Extract directly uploaded images (in-cell & floating) ---
+  try {
+    const exportUrl = `https://docs.google.com/spreadsheets/d/${ss.getId()}/export?format=xlsx&gid=${sheet.getSheetId()}`;
+    const response = UrlFetchApp.fetch(exportUrl, {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true
+    });
+
+    if (response.getResponseCode() === 200) {
+      const zipBlob = response.getBlob().setContentType('application/zip');
+      const files = Utilities.unzip(zipBlob);
+
+      files.forEach(fileBlob => {
+        const path = fileBlob.getName();
+        if (path.startsWith('xl/media/')) {
+          const fileName = path.split('/').pop();
+          fileBlob.setName(`Uploaded_${fileName}`);
+          folder.createFile(fileBlob);
+          uploadedCount++;
+        }
+      });
+    } else {
+      Logger.log('Could not export embedded images. HTTP status: ' + response.getResponseCode());
+    }
+  } catch (e) {
+    Logger.log('Error extracting uploaded images: ' + e.message);
+  }
+
+  Logger.log(`Done! Saved ${linkCount} linked photo(s) and ${uploadedCount} uploaded photo(s) to "${FOLDER_NAME}".`);
+  if (failedRows.length) {
+    Logger.log('Failed link rows: ' + [...new Set(failedRows)].join(', '));
+  }
+}
